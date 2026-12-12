@@ -11,6 +11,11 @@
     "latchberry"
   ],
   "homepage": "https://latchberry.vercel.app",
+  "support": {
+    "source": "https://github.com/LatchBerryorg/latchberry-php",
+    "issues": "https://github.com/LatchBerryorg/latchberry-php/issues",
+    "docs": "https://latchberry.vercel.app/docs/quickstart-php"
+  },
   "require": {
     "php": ">=7.4",
     "ext-json": "*",

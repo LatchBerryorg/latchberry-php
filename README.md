@@ -14,8 +14,8 @@ offline license files, issue and manage licenses from your backend, and verify w
 Today, download it from our site:
 
 ```bash
-curl -LO https://latchberry.vercel.app/sdk/php/latchberry-php-1.0.0.zip
-unzip latchberry-php-1.0.0.zip -d vendor/latchberry
+curl -LO https://latchberry.vercel.app/sdk/php/latchberry-php-1.0.1.zip
+unzip latchberry-php-1.0.1.zip -d vendor/latchberry
 ```
 
 ```php
@@ -31,7 +31,7 @@ Or point Composer at the zip:
 }
 ```
 
-From Packagist (**coming soon**):
+From [Packagist](https://packagist.org/packages/latchberry/latchberry):
 
 ```bash
 composer require latchberry/latchberry
@@ -85,7 +85,8 @@ methods `has($entitlement)`, `entitlements()`, `type()`, `expiresAt()`, `leaseEx
 |---|---|---|
 | `product` | required | product id |
 | `publicKey` | required | product public key (base64), pinned |
-| `apiBase` | `https://latchberry.vercel.app/v1` | API root |
+| `apiBase` | `https://latchberry-edge.latchberry.workers.dev/v1` (edge) | API root; setting it turns the automatic fallback off |
+| `fallbackApiBase` | `https://latchberry.vercel.app/v1` (origin) when `apiBase` is not set | tried once on network error, timeout, HTTP 429 or 5xx; `null` or `''` = off |
 | `cacheDir` | per-user cache folder | where signed leases are kept; `false` = memory only |
 | `timeout` | `10` | HTTP timeout, seconds |
 | `publishableKey` | null | optional `lb_live_pk_...` sent as Bearer token |
@@ -118,6 +119,15 @@ Every server answer is a signed envelope with two times:
 - `lease_expires_at` (default issued + 72 h, the policy's offline grace): if the server cannot be
   reached (network error, timeout, HTTP 429 or 5xx), `validate()` returns the cached lease with
   `$result->offline === true` until this time, then `valid = false, code = "LEASE_EXPIRED"`.
+
+### Edge endpoint and origin fallback
+
+Client calls go to the Cloudflare edge (`Latchberry::DEFAULT_API_BASE`) by default. If that attempt
+fails with a network error, a timeout, HTTP 429 or any 5xx, the SDK repeats the same request once
+(same body and nonce) against the origin (`Latchberry::ORIGIN_API_BASE`). Any other status is
+final. Only when both fail does the offline lease logic above run, so the worst case is twice the
+timeout before the cached lease is used. Answers from either base are verified with the same pinned
+key. `LatchberryAdmin` keeps using the origin with no fallback.
 
 Cached leases live in `%LOCALAPPDATA%\Latchberry\cache`, `~/Library/Caches/Latchberry` or
 `~/.cache/latchberry` (same files as the Python and JavaScript SDKs). Every entry is
@@ -214,8 +224,21 @@ Latchberry SDK computes on that machine. The machine id is the Windows `MachineG
 ## Testing
 
 ```bash
-php tests/run.php          # shared vectors, lease cache, signed mock flow, admin, webhooks (offline)
-php tests/run.php --live   # + live API checks
+php tests/run.php                      # shared vectors, lease cache, signed mock flow, admin, webhooks,
+                                       # fallback cases against two local mock servers (needs Node 18+)
+php tests/run.php --live --fp=<fp>     # + live API checks with an already activated test fingerprint
 ```
 
+The fallback cases use the JavaScript SDK's mock server (`sdks/js/test/mock-server.mjs`, override
+the path with `LB_MOCK_SERVER`); without it they report one failure and the rest still run.
+
+## Changelog
+
+- **1.0.1**: Default endpoint is the Cloudflare edge; on 429/5xx/timeout/network error the SDK retries once against the origin before using the cached lease.
+- **1.0.0**: First release.
+
 MIT License.
+
+## Source
+
+https://github.com/LatchBerryorg/latchberry-php

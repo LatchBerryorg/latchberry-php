@@ -15,7 +15,11 @@ namespace Latchberry;
  * Options:
  *  - product (required)        Product id, e.g. "prod_8Kx2mQ".
  *  - publicKey (required)      Product Ed25519 public key (base64 from the dashboard). Pinned.
- *  - apiBase                   Default https://latchberry.vercel.app/v1
+ *  - apiBase                   Default https://latchberry-edge.latchberry.workers.dev/v1 (the edge).
+ *                              Setting it turns the automatic fallback off.
+ *  - fallbackApiBase           Tried once when the primary fails with a network error, timeout,
+ *                              HTTP 429 or 5xx. Default https://latchberry.vercel.app/v1 (the
+ *                              origin) when apiBase is not set, else none. null or '' = off.
  *  - cacheDir                  Folder for the signed lease cache. null = per-user cache folder,
  *                              false = memory only.
  *  - timeout                   HTTP timeout in seconds (default 10).
@@ -28,8 +32,11 @@ namespace Latchberry;
  */
 class Latchberry
 {
-    public const DEFAULT_API_BASE = 'https://latchberry.vercel.app/v1';
-    public const VERSION = '1.0.0';
+    /** Default client endpoint: the Cloudflare edge. */
+    public const DEFAULT_API_BASE = 'https://latchberry-edge.latchberry.workers.dev/v1';
+    /** The origin API (Vercel): the client's fallback and the admin client's default. */
+    public const ORIGIN_API_BASE = 'https://latchberry.vercel.app/v1';
+    public const VERSION = '1.0.1';
 
     /** @var string */
     public $product;
@@ -37,6 +44,8 @@ class Latchberry
     public $publicKey;
     /** @var string */
     public $apiBase;
+    /** @var string|null null = no fallback */
+    public $fallbackApiBase;
     /** @var float */
     public $timeout;
     /** @var string|null */
@@ -67,7 +76,10 @@ class Latchberry
         }
         $this->product = (string) $options['product'];
         $this->publicKey = Envelope::decodePublicKey((string) $options['publicKey']);
-        $this->apiBase = rtrim((string) ($options['apiBase'] ?? self::DEFAULT_API_BASE), '/');
+        $custom = isset($options['apiBase']) && $options['apiBase'] !== '';
+        $this->apiBase = rtrim($custom ? (string) $options['apiBase'] : self::DEFAULT_API_BASE, '/');
+        $fb = array_key_exists('fallbackApiBase', $options) ? $options['fallbackApiBase'] : ($custom ? null : self::ORIGIN_API_BASE);
+        $this->fallbackApiBase = ($fb === null || $fb === '' || $fb === false) ? null : rtrim((string) $fb, '/');
         $this->timeout = (float) ($options['timeout'] ?? 10.0);
         $this->publishableKey = $options['publishableKey'] ?? null;
         $this->version = $options['version'] ?? null;
@@ -138,13 +150,53 @@ class Latchberry
         if ($fingerprint) {
             $payload['fingerprint'] = $fingerprint;
         }
-        [$status, $text] = call_user_func($this->transport, 'POST', $this->apiBase . '/client/' . $action, $payload, $this->headers(), $this->timeout);
+        [$status, $text] = $this->send('POST', '/client/' . $action, $payload);
         if ($status !== 200) {
             Http::raiseForStatus((int) $status, (string) $text);
             throw new LatchberryException('BAD_RESPONSE', "Unexpected HTTP $status.", (int) $status);
         }
         $p = Envelope::verify((string) $text, $this->publicKey, $this->product, $nonce, $fingerprint, $this->now());
         return new Result($p, Envelope::strip((string) $text));
+    }
+
+    /**
+     * @param array<string,mixed>|null $body
+     * @return array{0:int,1:string}
+     */
+    private function send(string $method, string $path, ?array $body): array
+    {
+        return self::sendWithFallback($this->transport, $method, $this->apiBase, $this->fallbackApiBase, $path, $body, $this->headers(), $this->timeout);
+    }
+
+    /**
+     * Send to $primary; on a network error, timeout, HTTP 429 or 5xx repeat the same request once
+     * against $fallback (if any). Every other status is final.
+     * @param array<string,mixed>|null $body
+     * @param array<string,string> $headers
+     * @return array{0:int,1:string}
+     */
+    public static function sendWithFallback(callable $transport, string $method, string $primary, ?string $fallback, string $path, ?array $body, array $headers, float $timeout): array
+    {
+        try {
+            $res = call_user_func($transport, $method, $primary . $path, $body, $headers, $timeout);
+        } catch (LatchberryException $e) {
+            if ($fallback === null || $e->errorCode !== 'NETWORK_ERROR') {
+                throw $e;
+            }
+            return call_user_func($transport, $method, $fallback . $path, $body, $headers, $timeout);
+        }
+        $status = (int) $res[0];
+        if ($fallback !== null && ($status === 429 || $status >= 500)) {
+            try {
+                return call_user_func($transport, $method, $fallback . $path, $body, $headers, $timeout);
+            } catch (LatchberryException $e) {
+                if ($e->errorCode !== 'NETWORK_ERROR') {
+                    throw $e;
+                }
+                return $res; // keep the primary's 429/5xx; the offline logic treats both the same way
+            }
+        }
+        return $res;
     }
 
     // ------------------------------------------------------------------ cache
@@ -384,14 +436,16 @@ class Latchberry
     /** GET /client/ping -> ['ok' => true, 'time' => ...] */
     public function ping(): array
     {
-        [$status, $text] = call_user_func($this->transport, 'GET', $this->apiBase . '/client/ping', null, $this->headers(), $this->timeout);
+        [$status, $text] = $this->send('GET', '/client/ping', null);
         return (array) Http::raiseForStatus((int) $status, (string) $text);
     }
 
     /** Fetch a product's public key (tooling only: pin the key in your app). */
-    public static function fetchPublicKey(string $product, string $apiBase = self::DEFAULT_API_BASE, float $timeout = 10.0): string
+    public static function fetchPublicKey(string $product, ?string $apiBase = null, float $timeout = 10.0): string
     {
-        [$status, $text] = Http::request('GET', rtrim($apiBase, '/') . '/client/products/' . rawurlencode($product) . '/public-key', null, [], $timeout);
+        $custom = $apiBase !== null && $apiBase !== '';
+        [$status, $text] = self::sendWithFallback([Http::class, 'request'], 'GET', rtrim($custom ? $apiBase : self::DEFAULT_API_BASE, '/'),
+            $custom ? null : self::ORIGIN_API_BASE, '/client/products/' . rawurlencode($product) . '/public-key', null, [], $timeout);
         $d = Http::raiseForStatus((int) $status, (string) $text);
         return (string) ($d['public_key'] ?? '');
     }

@@ -39,13 +39,13 @@ class LatchberryAdmin
     /** @var Admin\Events */
     public $events;
 
-    public function __construct(string $secretKey, string $apiBase = Latchberry::DEFAULT_API_BASE, float $timeout = 30.0, ?callable $transport = null)
+    public function __construct(string $secretKey, string $apiBase = Latchberry::ORIGIN_API_BASE, float $timeout = 30.0, ?callable $transport = null)
     {
         if ($secretKey === '' || strpos($secretKey, '_pk_') !== false) {
             throw new \InvalidArgumentException('LatchberryAdmin needs a secret key (lb_live_sk_... or lb_test_sk_...)');
         }
         $this->secretKey = $secretKey;
-        $this->apiBase = rtrim($apiBase ?: Latchberry::DEFAULT_API_BASE, '/');
+        $this->apiBase = rtrim($apiBase ?: Latchberry::ORIGIN_API_BASE, '/');
         $this->timeout = $timeout;
         $this->transport = $transport ?? [Http::class, 'request'];
         $this->licenses = new Admin\Licenses($this);

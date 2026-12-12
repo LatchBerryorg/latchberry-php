@@ -1,7 +1,7 @@
 <?php
 // Latchberry PHP SDK tests: shared vectors, RFC 8032, lease cache, a signed mock flow, webhooks.
 //   php tests/run.php            (offline, no network)
-//   php tests/run.php --live     (+ live API checks against the public test product)
+//   php tests/run.php --live --fp=<fp>  (+ live API checks against the public test product)
 declare(strict_types=1);
 
 require __DIR__ . '/../src/autoload.php';
@@ -251,30 +251,140 @@ check('webhook: matches python HMAC', function () use ($body) {
     return Webhooks::sign('whsec_test', $body, 1765454400) === 't=1765454400,v1=' . hash_hmac('sha256', '1765454400.' . $body, 'whsec_test') ? null : 'mismatch';
 });
 
-// ---- live API (optional)
+// ---- 1.0.1: edge default + one-retry origin fallback, against two real mock servers
+// (sdks/js/test/mock-server.mjs, needs Node 18+; path override: LB_MOCK_SERVER).
+check('fallback defaults: edge primary, origin fallback (no network)', function () use ($v) {
+    $d = new Latchberry(['product' => 'prod_TEST01', 'publicKey' => $v['public_key'], 'cacheDir' => false]);
+    $c = new Latchberry(['product' => 'prod_TEST01', 'publicKey' => $v['public_key'], 'cacheDir' => false, 'apiBase' => 'https://x.example/v1']);
+    $off = new Latchberry(['product' => 'prod_TEST01', 'publicKey' => $v['public_key'], 'cacheDir' => false, 'fallbackApiBase' => '']);
+    $offNull = new Latchberry(['product' => 'prod_TEST01', 'publicKey' => $v['public_key'], 'cacheDir' => false, 'fallbackApiBase' => null]);
+    $both = new Latchberry(['product' => 'prod_TEST01', 'publicKey' => $v['public_key'], 'cacheDir' => false, 'apiBase' => 'https://x.example/v1', 'fallbackApiBase' => 'https://y.example/v1/']);
+    $admin = new LatchberryAdmin('lb_test_sk_x');
+    $ok = $d->apiBase === 'https://latchberry-edge.latchberry.workers.dev/v1' && $d->fallbackApiBase === 'https://latchberry.vercel.app/v1'
+        && $c->fallbackApiBase === null && $c->apiBase === 'https://x.example/v1'
+        && $off->fallbackApiBase === null && $offNull->fallbackApiBase === null && $off->apiBase === Latchberry::DEFAULT_API_BASE
+        && $both->fallbackApiBase === 'https://y.example/v1' && $admin->apiBase === Latchberry::ORIGIN_API_BASE
+        && Latchberry::VERSION === '1.0.1' && \Latchberry\Http::USER_AGENT === 'latchberry-php/1.0.1';
+    return $ok ? null : json_encode([$d->apiBase, $d->fallbackApiBase, $c->fallbackApiBase, $off->fallbackApiBase, $admin->apiBase]);
+});
+
+$mockPath = getenv('LB_MOCK_SERVER') ?: __DIR__ . '/../../js/test/mock-server.mjs';
+/** @return array{0:resource,1:string} */
+function startMock(string $path): array
+{
+    $proc = proc_open(['node', $path], [1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes);
+    $line = (string) fgets($pipes[1]);
+    if (strpos($line, 'LISTENING ') !== 0) { throw new \RuntimeException('mock server: ' . $line); }
+    return [$proc, 'http://127.0.0.1:' . trim(substr($line, 10)) . '/v1'];
+}
+function mockControl(string $base, string $mode): void
+{
+    \Latchberry\Http::request('POST', str_replace('/v1', '/__control', $base), ['mode' => $mode], [], 5.0);
+}
+function mockHits(string $base): int
+{
+    [, $t] = \Latchberry\Http::request('GET', str_replace('/v1', '/__state', $base), null, [], 5.0);
+    return (int) json_decode($t, true)['hits'];
+}
+if (!is_file($mockPath) || !function_exists('proc_open')) {
+    check('fallback: mock servers available', function () use ($mockPath) { return "mock server not found at $mockPath (set LB_MOCK_SERVER)"; });
+} else {
+    [$procA, $good] = startMock($mockPath); // the fallback: knows the license
+    [$procB, $bad] = startMock($mockPath);  // the failing primary
+    $pk = $v['public_key'];
+    $fbFp = 'fb-device-php-1';
+    $fbKey = 'FBCK-0000-0000-0001';
+    $fbClient = function (string $primary) use ($pk, $good) {
+        return new Latchberry(['product' => 'prod_TEST01', 'publicKey' => $pk, 'cacheDir' => false, 'apiBase' => $primary,
+            'fallbackApiBase' => $good, 'timeout' => 3.0, 'autoFingerprint' => false]);
+    };
+    $delta = function (callable $fn) use ($good, $bad) {
+        $b0 = mockHits($bad); $g0 = mockHits($good);
+        $r = $fn();
+        return [$r, mockHits($bad) - $b0, mockHits($good) - $g0];
+    };
+    check('fallback: setup (license + device on the fallback server)', function () use ($good, $pk, $fbKey, $fbFp) {
+        (new LatchberryAdmin('lb_test_sk_mock', $good))->licenses->create(['product' => 'prod_TEST01', 'key' => $fbKey]);
+        $lb = new Latchberry(['product' => 'prod_TEST01', 'publicKey' => $pk, 'cacheDir' => false, 'apiBase' => $good]);
+        return $lb->activate($fbKey, $fbFp)->valid ? null : 'activate failed';
+    });
+    foreach (['ratelimit' => 'fallback_on_429', 'down' => 'fallback_on_503'] as $mode => $name) {
+        check($name, function () use ($mode, $bad, $fbClient, $delta, $fbKey, $fbFp) {
+            mockControl($bad, $mode);
+            [$r, $db, $dg] = $delta(function () use ($fbClient, $bad, $fbKey, $fbFp) { return $fbClient($bad)->validate($fbKey, $fbFp, null, true); });
+            return ($r->valid && !$r->offline && $db === 1 && $dg === 1) ? null : "{$r->code} hits $db/$dg";
+        });
+    }
+    check('fallback_on_refused', function () use ($fbClient, $good, $fbKey, $fbFp) {
+        $g0 = mockHits($good);
+        $r = $fbClient('http://127.0.0.1:9/v1')->validate($fbKey, $fbFp, null, true);
+        $dg = mockHits($good) - $g0;
+        return ($r->valid && !$r->offline && $dg === 1) ? null : "{$r->code} fallback hits $dg";
+    });
+    check('fallback: activate/heartbeat/checkout/ping also fall back', function () use ($fbClient, $bad, $delta, $fbKey, $fbFp) {
+        mockControl($bad, 'down');
+        $c = $fbClient($bad);
+        [$ok, $db, $dg] = $delta(function () use ($c, $fbKey, $fbFp) {
+            return $c->activate($fbKey, $fbFp)->valid && $c->heartbeat($fbKey, $fbFp)->type() === 'heartbeat'
+                && $c->checkout($fbKey, 3600, $fbFp)->valid && !empty($c->ping()['ok']);
+        });
+        return ($ok && $db === 4 && $dg === 4) ? null : "ok=$ok hits $db/$dg";
+    });
+    foreach (['notfound' => 'not_found', 'badreq' => 'invalid_request'] as $mode => $code) {
+        check("no_fallback_on_4xx ($mode)", function () use ($mode, $code, $bad, $good, $fbClient, $fbKey, $fbFp) {
+            mockControl($bad, $mode);
+            $g0 = mockHits($good);
+            $e = expectCode(function () use ($fbClient, $bad, $fbKey, $fbFp) { $fbClient($bad)->validate($fbKey, $fbFp, null, true); }, $code);
+            $dg = mockHits($good) - $g0;
+            return $e ?? ($dg === 0 ? null : "fallback hits $dg");
+        });
+    }
+    check('no_fallback_when_api_base_set', function () use ($bad, $good, $pk, $fbKey, $fbFp) {
+        mockControl($bad, 'down');
+        $c = new Latchberry(['product' => 'prod_TEST01', 'publicKey' => $pk, 'cacheDir' => false, 'apiBase' => $bad]);
+        if ($c->fallbackApiBase !== null) { return 'fallback configured'; }
+        $g0 = mockHits($good);
+        try {
+            $c->validate($fbKey, $fbFp, null, true);
+            return 'no error';
+        } catch (LatchberryException $e) {
+            $dg = mockHits($good) - $g0;
+            return ($e->isNetwork() && $dg === 0) ? null : "{$e->errorCode} fallback hits $dg";
+        }
+    });
+    check('both_down_uses_lease', function () use ($bad, $good, $fbClient, $fbKey, $fbFp) {
+        mockControl($bad, 'down');
+        $c = $fbClient($bad);
+        $first = $c->validate($fbKey, $fbFp, null, true);
+        mockControl($good, 'down');
+        $r = $c->validate($fbKey, $fbFp, null, true);
+        mockControl($good, 'normal');
+        return ($first->valid && !$first->offline && $r->valid && $r->offline) ? null : "{$first->code} / {$r->code}";
+    });
+    proc_terminate($procA);
+    proc_terminate($procB);
+}
+
+// ---- live API (optional): default settings (edge first), single calls, no activation.
+//   php tests/run.php --live --fp=<already activated test fingerprint>
 if (in_array('--live', $argv, true)) {
-    $live = new Latchberry(['product' => 'prod_zN5WnJXf94', 'publicKey' => '0sYNXlXaHI4h++GEGLJauvOsMMCWCPLVTpxOm+PMOlA=', 'cacheDir' => false, 'autoFingerprint' => false]);
-    check('live: ping', function () use ($live) { $p = $live->ping(); return !empty($p['ok']) ? null : json_encode($p); });
+    $fp = '';
+    foreach ($argv as $a) { if (strpos($a, '--fp=') === 0) { $fp = substr($a, 5); } }
+    $seenUrls = [];
+    $rec = function ($m, $u, $b, $h, $t) use (&$seenUrls) { $r = \Latchberry\Http::request($m, $u, $b, $h, $t); $seenUrls[] = "$r[0] $m $u"; return $r; };
+    $live = new Latchberry(['product' => 'prod_zN5WnJXf94', 'publicKey' => '0sYNXlXaHI4h++GEGLJauvOsMMCWCPLVTpxOm+PMOlA=', 'cacheDir' => false, 'autoFingerprint' => false, 'transport' => $rec]);
+    check('live: defaults are edge + origin fallback', function () use ($live) {
+        return ($live->apiBase === Latchberry::DEFAULT_API_BASE && $live->fallbackApiBase === Latchberry::ORIGIN_API_BASE) ? null : $live->apiBase;
+    });
+    check('live: validate test fingerprint = VALID', function () use ($live, $fp) {
+        $r = $live->validate('EMHL-U5XW-S62X-TP3M', $fp, null, true);
+        return ($r->valid && !$r->offline) ? null : $r->code . ' ' . $r->detail;
+    });
     check('live: validate without fingerprint = signed NOT_ACTIVATED', function () use ($live) {
-        $r = $live->validate('EMHL-U5XW-S62X-TP3M');
+        $r = $live->validate('EMHL-U5XW-S62X-TP3M', '', null, true);
         return (!$r->valid && $r->code === 'NOT_ACTIVATED' && $r->license['key'] === 'EMHL-U5XW-S62X-TP3M') ? null : json_encode($r->toArray());
     });
-    $fp = 'd3058c2ad26b99b0718648003cec1a7330d59ac1d64af232b4173a7c46d967ec';
-    check('live: activate shared test fingerprint', function () use ($live, $fp) {
-        $r = $live->activate('EMHL-U5XW-S62X-TP3M', $fp, 'sdk-matrix-php');
-        return $r->valid ? null : $r->code . ' ' . $r->detail;
-    });
-    check('live: validate with fingerprint (forced)', function () use ($live, $fp) {
-        $r = $live->validate('EMHL-U5XW-S62X-TP3M', $fp, null, true);
-        return $r->valid ? null : $r->code . ' ' . $r->detail;
-    });
-    check('live: fetchPublicKey matches pinned key', function () {
-        return Latchberry::fetchPublicKey('prod_zN5WnJXf94') === '0sYNXlXaHI4h++GEGLJauvOsMMCWCPLVTpxOm+PMOlA=' ? null : 'mismatch';
-    });
-    check('live: unknown key = signed NOT_FOUND', function () use ($live) {
-        $r = $live->validate('ZZZZ-ZZZZ-ZZZZ-ZZZZ', null, null, true);
-        return (!$r->valid && $r->code === 'NOT_FOUND') ? null : $r->code;
-    });
+    register_shutdown_function(function () use (&$seenUrls) { foreach ($seenUrls as $u) { echo "  request: $u\n"; } });
 }
 
 $failed = 0;

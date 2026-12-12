@@ -12,8 +12,8 @@ namespace Latchberry;
  */
 final class Http
 {
-    public const VERSION = '1.0.0';
-    public const USER_AGENT = 'latchberry-php/1.0.0';
+    public const VERSION = '1.0.1';
+    public const USER_AGENT = 'latchberry-php/1.0.1';
 
     /**
      * @param array<string,mixed>|null $body

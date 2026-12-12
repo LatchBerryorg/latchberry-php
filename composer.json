@@ -1,0 +1,27 @@
+{
+  "name": "latchberry/latchberry",
+  "description": "Official PHP SDK for Latchberry software licensing: activate and validate license keys, Ed25519-signed offline leases, offline license files, server-side license management and webhook verification.",
+  "type": "library",
+  "license": "MIT",
+  "keywords": [
+    "licensing",
+    "license-keys",
+    "software-licensing",
+    "ed25519",
+    "latchberry"
+  ],
+  "homepage": "https://latchberry.vercel.app",
+  "require": {
+    "php": ">=7.4",
+    "ext-json": "*",
+    "ext-sodium": "*"
+  },
+  "suggest": {
+    "ext-curl": "Faster HTTP; the SDK falls back to PHP streams without it"
+  },
+  "autoload": {
+    "classmap": [
+      "src/"
+    ]
+  }
+}
